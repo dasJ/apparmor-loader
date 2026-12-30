@@ -6,9 +6,10 @@ use anyhow::Result;
 use anyhow::anyhow;
 use log::{debug, error, info, warn};
 use sha_256::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
@@ -151,6 +152,97 @@ fn loaded_profiles() -> Result<HashMap<String, LoadedProfile>> {
     }
 }
 
+fn find_profiles_in_use() -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!("Failed to read entry from /proc: {e}");
+                continue;
+            }
+        };
+        // Filters out non-pid entries
+        let Ok(pid) = entry
+            .file_name()
+            .to_str()
+            .unwrap_or_default()
+            .parse::<u64>()
+        else {
+            continue;
+        };
+        // Find path in procfs
+        let path = entry.path();
+        let Some(path) = path.to_str() else {
+            warn!("Failed to get path of proc entry");
+            continue;
+        };
+        // Find profile
+        let tasks = match fs::read_dir(format!("{path}/task")) {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                // Process died while we were reading the threads
+                if e.kind() != ErrorKind::NotFound {
+                    warn!("Failed to list tasks of {path}: {e}");
+                }
+                continue;
+            }
+        };
+        for entry in tasks {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    warn!("Failed to read task entry from /proc: {e}");
+                    continue;
+                }
+            };
+            // Filters out non-tid entries
+            let Ok(tid) = entry
+                .file_name()
+                .to_str()
+                .unwrap_or_default()
+                .parse::<u64>()
+            else {
+                continue;
+            };
+            // Find path in procfs
+            let path = entry.path();
+            let Some(path) = path.to_str() else {
+                warn!("Failed to get path of proc entry");
+                continue;
+            };
+            let label = match fs::read_to_string(format!("{path}/attr/apparmor/current"))
+                .or_else(|_| fs::read_to_string(format!("{path}/attr/current")))
+            {
+                Ok(profile) => profile,
+                Err(e) => {
+                    if e.kind() == ErrorKind::NotFound {
+                        continue; // No message, this is a race
+                    }
+                    warn!("Failed to find profile of thread {tid} of {pid}: {e}");
+                    continue;
+                }
+            };
+            let label = label.trim_end();
+            // Strip the trailing " (mode)", names themselves may contain spaces
+            let label = match label.rfind(" (") {
+                Some(idx) if label.ends_with(')') => &label[..idx],
+                _ => label,
+            };
+            for profile in label
+                .split("//&") // stacked profiles
+                .filter(|component| *component != "unconfined" && !component.starts_with(':'))
+                // children and hats
+                .map(|component| component.split("//").next().unwrap_or(component))
+            {
+                debug!("Process {pid} (thread {tid}) uses profile {profile}");
+                out.insert(profile.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Returns the zstd compression level `AppArmor` expects profiles to be loaded, trying to get to 10
 fn zstd_compression_level() -> i32 {
     if fs::read_to_string("/sys/kernel/security/apparmor/features/policy/compressed_load")
@@ -229,13 +321,25 @@ fn main() -> Result<()> {
 
     let mut profiles_to_unload = vec![];
     let mut profiles_to_load = vec![];
+    let mut profiles_in_use = None;
     // Unload unknown profiles
     for profile_name in loaded_profiles
         .keys()
         .filter(|profile_name| !expected_profile_names.contains_key(profile_name))
     {
-        info!("Need to unload {profile_name}");
-        profiles_to_unload.push(profile_name);
+        let profiles = if let Some(ref p) = profiles_in_use {
+            p
+        } else {
+            let p = find_profiles_in_use()?;
+            profiles_in_use = Some(p);
+            profiles_in_use.as_ref().unwrap()
+        };
+        if profiles.contains(profile_name) {
+            info!("Profile {profile_name} is still in use, not unloading");
+        } else {
+            info!("Need to unload {profile_name}");
+            profiles_to_unload.push(profile_name);
+        }
     }
 
     // Load missing profiles

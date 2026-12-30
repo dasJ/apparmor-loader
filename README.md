@@ -8,13 +8,14 @@ against what the kernel has loaded, and then:
 
 - **loads** profiles that are missing,
 - **replaces** profiles whose compiled policy differs,
-- **unloads** every loaded profile that is not defined in the directory,
+- **unloads** every loaded profile that is not defined in the directory, unless
+  a running process is still confined by it,
 - leaves unchanged profiles alone.
 
 > **Warning:** the directory is treated as the complete set of profiles for the
 > system. Profiles loaded by anything else (Docker, LXC, libvirt, snap, manual
-> `apparmor_parser` calls) are unloaded. Processes confined by an unloaded
-> profile keep running, but unconfined.
+> `apparmor_parser` calls) are unloaded as soon as no process uses them if the 
+> tool is run again.
 
 ## Usage
 
@@ -52,6 +53,8 @@ environment.
 ### Exit status
 
 - `0`: the kernel state matches the directory (or the dry run finished).
+  Profiles that were kept because they are still in use do not count as a
+  failure.
 - non-zero: a profile failed to compile, a profile name is defined in two
   files, or a load/unload failed.
 
@@ -71,7 +74,16 @@ unloading are logged and the remaining profiles are still processed.
 3. **Compare.** A file is loaded if any of its profiles is missing or has a
    different `raw_sha256`. All profiles from one file share one hash, because
    the file is loaded as a single blob.
-4. **Apply.** Unloads go to `.remove` (one profile name per write), loads and
+4. **Check for use.** Only if there is something to unload, the loader reads
+   the confinement label of every thread from
+   `/proc/<pid>/task/<tid>/attr/apparmor/current` (falling back to
+   `.../attr/current`). A process in a child profile or hat counts as using the
+   top-level parent, and a stacked label counts for each profile in the stack.
+   A profile that still confines a thread is not unloaded, because removing it
+   would leave that thread running unconfined. It is logged as `still in use`
+   and stays loaded with its old policy; a later run unloads it once the last
+   such process has exited.
+5. **Apply.** Unloads go to `.remove` (one profile name per write), loads and
    replacements to `.replace` (one blob per write). The binary that was hashed
    is the binary that is written, so each file is compiled only once and the
    next run sees it as unchanged.
@@ -110,5 +122,11 @@ not taken from documentation.
   blob as their parent, so they are covered by the parent's hash.
 - The `apparmor_parser` policy cache is not used; every run compiles every
   file.
+- The in-use check is a snapshot: a process that enters a profile between the
+  scan and the unload is not seen.
+- A profile that is kept because it is in use is not re-evaluated until the
+  loader runs again; nothing triggers a run when the process exits.
+- Running in a container will not find all processes, possibly unloading too
+  many profiles.
 - Replacing a profile updates running processes confined by it. Loading a
   profile does not confine processes that are already running.
