@@ -434,7 +434,7 @@ fn main() -> Result<()> {
         });
         match f.write(&blob) {
             Ok(bytes) => {
-                if bytes != blob.len() {
+                if bytes != blob.len() && bytes != profile.binary.len() {
                     warn!(
                         "Short write while replacing {}",
                         profile
