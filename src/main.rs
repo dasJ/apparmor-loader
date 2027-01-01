@@ -428,10 +428,14 @@ fn main() -> Result<()> {
                 break;
             }
         };
-        let blob = compress_kernel_blob(&profile.binary, compression_level).unwrap_or_else(|e| {
-            warn!("Failed to compress blob, continuing without compression: {e}");
-            profile.binary.clone()
-        });
+        let mut blob =
+            compress_kernel_blob(&profile.binary, compression_level).unwrap_or_else(|e| {
+                warn!("Failed to compress blob, continuing without compression: {e}");
+                profile.binary.clone()
+            });
+        if blob.len() > profile.binary.len() {
+            blob.clone_from(&profile.binary);
+        }
         match f.write(&blob) {
             Ok(bytes) => {
                 if bytes != blob.len() && bytes != profile.binary.len() {
